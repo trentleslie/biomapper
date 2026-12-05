@@ -754,7 +754,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
             triage=triage_dump(job.job_id) if job is not None else None,
         )
 
-    # A status belongs in set_triage. Status-like keys (status, human_confirmed, ...) must be refused, not silently dropped: a
+    # Status-like keys (status, human_confirmed, ...) must be refused, not silently dropped: a
     # suggestion has no status, and an agent that thinks it set one would misreport it.
     _forbid_extra_arguments(server, "record_suggestion")
 
