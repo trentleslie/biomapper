@@ -94,6 +94,8 @@ class ServerConfig:
     review_page_max: int = 50
     link_member_cap: int = 50
     link_identifier_cap: int = 12
+    # Triage (Phase 2): items per set_triage call, checked before any change.
+    triage_max_items: int = 500
 
     # Clocks: wall time for persisted timestamps, monotonic for durations and the loop guard.
     wall_clock: Callable[[], float] = time.time

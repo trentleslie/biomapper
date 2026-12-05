@@ -114,6 +114,11 @@ class GetCandidatesResult(BaseModel):
     results: list[RefCandidates]
     provenance: Provenance
     note: str = CANDIDATES_NOTE
+    # Phase 2. Triage counts per job whose refs were asked for; absent for interactive refs.
+    triage: dict[str, Any] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+        description="job_id -> where that job's review items stand in triage (set_triage)",
+    )
 
 
 # ---------------------------------------------------------------------------
