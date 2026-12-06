@@ -144,7 +144,7 @@ async def test_the_stdio_server_starts_and_lists_its_tools(tmp_path: Path) -> No
                      "cancel_job", "list_entity_types", "list_vocabularies", "list_annotators",
                      "server_info", "get_candidates", "record_suggestion",
                      "harmonize_cohorts", "harmonize_many", "list_review_items",
-                     "get_review_item"}
+                     "get_review_item", "set_triage"}
 
 
 def test_pydantic_floor_supports_field_exclude_if() -> None:

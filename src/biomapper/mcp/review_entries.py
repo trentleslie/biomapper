@@ -56,6 +56,7 @@ from biomapper.mcp._storage import private_dir, utc, write_private
 from biomapper.mcp.config import ServerConfig
 from biomapper.mcp.jobs import HarmonizeJob, _Stop
 from biomapper.mcp.references import RefError, RefStore, new_link_ref
+from biomapper.mcp.triage import TriageCounts
 from biomapper.models import MappingResult
 
 if TYPE_CHECKING:
@@ -258,12 +259,18 @@ class ReviewItemSummary(BaseModel):
         "fetch_failed or not_captured (node names)."
     )
     suggestion: str | None = Field(default=None, description="The current agent suggestion")
+    triage_status: str = Field(
+        default="left_as_is", description="send_to_experts, settled or left_as_is (set_triage)"
+    )
 
 
 class ReviewItemsPage(BaseModel):
     job_id: str
     total: int
     counts: dict[str, int]
+    triage: TriageCounts | None = Field(
+        default=None, description="Where ALL the job's review items stand in triage"
+    )
     skipped_no_node: int
     offset: int
     limit: int
@@ -314,6 +321,10 @@ class ReviewItemDetail(BaseModel):
     job_id: str
     impact: int
     suggestion: str | None = None
+    triage_status: str = "left_as_is"
+    triage: TriageCounts | None = Field(
+        default=None, description="Where ALL the job's review items stand in triage"
+    )
     row: RowDetail | None = None
     link: LinkDetail | None = None
     next_step: str
@@ -411,8 +422,15 @@ def page(
     offset: int,
     limit: int,
     suggestion_of: Any,  # noqa: ANN401 — (entry) -> str | None
+    status: str | None = None,
+    status_of: Any = None,  # noqa: ANN401 — (ref) -> triage status
+    triage: TriageCounts | None = None,
 ) -> ReviewItemsPage:
-    chosen = [e for e in index.entries if kind is None or e.kind == kind]
+    def triaged(entry: ReviewEntry) -> str:
+        return status_of(entry.ref) if status_of is not None else "left_as_is"
+
+    chosen = [e for e in index.entries
+              if (kind is None or e.kind == kind) and (status is None or triaged(e) == status)]
     window = chosen[offset : offset + limit]
     end = offset + len(window)
     counts = index.counts()
@@ -424,7 +442,9 @@ def page(
         offset=offset,
         limit=limit,
         next_offset=end if end < len(chosen) else None,
-        items=[summarize(e, suggestion_of(e)) for e in window],
+        items=[summarize(e, suggestion_of(e)).model_copy(update={"triage_status": triaged(e)})
+               for e in window],
+        triage=triage,
     )
 
 

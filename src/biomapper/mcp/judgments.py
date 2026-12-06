@@ -135,6 +135,11 @@ class SuggestionResult(BaseModel):
         default=None, description="The job's choices.tsv, for map_file and harmonize job refs"
     )
     note: str = SUGGESTION_NOTE
+    # Phase 2. Absent for interactive refs, which are not triaged.
+    triage: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="Where the job's review items stand in triage (set_triage)",
+    )
 
 
 def latest_usable_set(record: RefRecord) -> CandidateSet:

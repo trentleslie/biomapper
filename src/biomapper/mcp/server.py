@@ -36,6 +36,7 @@ from biomapper.mcp import candidates as cands
 from biomapper.mcp import judgments as judg
 from biomapper.mcp import review_entries as rev
 from biomapper.mcp import tools
+from biomapper.mcp import triage as tri
 from biomapper.mcp._storage import utc
 from biomapper.mcp.config import ServerConfig
 from biomapper.mcp.gate import (
@@ -301,6 +302,33 @@ def _load_link(
     return job, index, entry
 
 
+def _triage_job(
+    state: AppState, job_id: str, roots: list[Path]
+) -> tuple[Any, list[tri.TriageItem]]:
+    """A finished job the session may triage, and the review items triage covers."""
+    try:
+        job = state.jobs._require_job(job_id)
+    except JobError as exc:
+        raise ToolError(str(exc)) from None
+    if not state.jobs._within(job, state.jobs.allowed_roots(roots)):
+        raise ToolError(
+            f"Job {job_id!r} reads or writes files outside the folders allowed in this session."
+        )
+    items = state.jobs.triage_items(job)
+    if items is None:
+        raise ToolError(
+            f"Job {job_id} is {job.state}; its review items can be triaged once it is "
+            "complete. Poll job_status."
+        )
+    return job, items
+
+
+def _triage_counts(state: AppState, job_id: str | None) -> tri.TriageCounts | None:
+    """Triage counts of a finished job, for a tool result; ``None`` when there is no such job."""
+    job = state.jobs._load(job_id or "")
+    return state.jobs.triage_counts(job) if job is not None else None
+
+
 def _suggestion_of(state: AppState) -> Callable[[rev.ReviewEntry], str | None]:
     return judg.suggestion_lookup(state.refs, wall_clock=state.config.wall_clock)
 
@@ -555,6 +583,12 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
             )
         client_roots = roots_from_uris(roots.roots)
         records = [_load_ref(state, ref, client_roots) for ref in wanted]
+        ref_jobs = list(dict.fromkeys(r.job_id for r in records if r.source == "job" and r.job_id))
+
+        def triage_now() -> dict[str, Any]:
+            found = {j: _triage_counts(state, j) for j in ref_jobs}
+            return {j: c.model_dump() for j, c in found.items() if c is not None}
+
         strong = [r.ref_id for r in records if r.weak_trigger is None]
         if strong:
             raise ToolError(
@@ -568,7 +602,8 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         records = [r for i, r in enumerate(records) if i not in ready]
         if not records:
             return cands.GetCandidatesResult(
-                results=[ready[i] for i in sorted(ready)], provenance=state.provenance()
+                results=[ready[i] for i in sorted(ready)], provenance=state.provenance(),
+                triage=triage_now(),
             )
         if state.candidate_budget.available() < len(records):
             raise ToolError(state.candidate_budget.refusal(len(records)))
@@ -621,6 +656,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         return cands.GetCandidatesResult(
             results=[ready[i] if i in ready else next(fetched) for i in range(len(wanted))],
             provenance=state.provenance(),
+            triage=triage_now(),
         )
 
     @server.tool(description=judg.RECORD_SUGGESTION_DESCRIPTION)
@@ -634,6 +670,10 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         state = _state(ctx)
         client_roots = roots_from_uris(roots.roots)
         store = judg.SuggestionStore(state.refs, wall_clock=state.config.wall_clock)
+
+        def triage_dump(job_id: str) -> dict[str, int] | None:
+            found = _triage_counts(state, job_id)
+            return found.model_dump() if found is not None else None
 
         def harmonize_rows(job: HarmonizeJob) -> list[list[Any]]:
             index = rev.EntryStore(state.config.home).load(job.job_id)
@@ -669,6 +709,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
                 suggestion_id=made.suggestion_id, ref=ref, choice=made.choice,
                 choice_source="link", supersedes=made.supersedes,
                 recorded_utc=made.recorded_utc, choices_path=written,
+                triage=triage_dump(link_job.job_id),
             )
 
         record = _load_ref(state, ref, client_roots)
@@ -710,6 +751,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
             supersedes=suggestion.supersedes,
             recorded_utc=suggestion.recorded_utc,
             choices_path=choices_path,
+            triage=triage_dump(job.job_id) if job is not None else None,
         )
 
     # Status-like keys (status, human_confirmed, ...) must be refused, not silently dropped: a
@@ -728,6 +770,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         kind: Literal["row", "link"] | None = None,
         offset: int = 0,
         limit: int | None = None,
+        status: tri.TriageStatus | None = None,
     ) -> rev.ReviewItemsPage:
         state = _state(ctx)
         cfg = state.config
@@ -741,8 +784,12 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         if offset < 0:
             raise ToolError(f"offset must be 0 or more (got {offset}).")
         _job, index = _review_index(state, job_id, roots_from_uris(roots.roots))
-        return rev.page(index, kind=kind, offset=offset, limit=size,
-                        suggestion_of=_suggestion_of(state))
+        return rev.page(
+            index, kind=kind, offset=offset, limit=size, suggestion_of=_suggestion_of(state),
+            status=status,
+            status_of=tri.lookup(cfg.home, job_id, tri.harmonize_items(index, state.refs)),
+            triage=_triage_counts(state, job_id),
+        )
 
     @server.tool(description=tools.REVIEW_DESCRIPTIONS["get_review_item"])
     async def get_review_item(
@@ -781,10 +828,80 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
             if found is None:
                 raise ToolError(f"No review item {ref!r} in job {record.job_id}.")
             entry = found
-        return rev.detail(entry, index, _suggestion_of(state)(entry))
+        out = rev.detail(entry, index, _suggestion_of(state)(entry))
+        out.triage_status = tri.lookup(
+            state.config.home, index.job_id, tri.harmonize_items(index, state.refs))(entry.ref)
+        out.triage = _triage_counts(state, index.job_id)
+        return out
 
     _forbid_extra_arguments(server, "list_review_items")
     _forbid_extra_arguments(server, "get_review_item")
+
+    # ------------------------------------------------------------------
+    # Triage (Phase 2): bulk statuses, proposed then confirmed. No request to BioMapper.
+    # ------------------------------------------------------------------
+
+    @server.tool(description=tri.SET_TRIAGE_DESCRIPTION)
+    async def set_triage(
+        job_id: str,
+        items: list[tri.TriageInput],
+        step: tri.TriageStep,
+        ctx: Context[AppState, Any],
+        roots: ClientRoots,
+    ) -> tri.SetTriageResult:
+        state = _state(ctx)
+        cap = state.config.triage_max_items
+        # The cap comes first: nothing is read or changed for a call over it.
+        if len(items) > cap:
+            raise ToolError(
+                f"set_triage takes at most {cap} items per call (got {len(items)}). Nothing was "
+                "changed. Split the items across calls."
+            )
+        if not items:
+            raise ToolError("set_triage needs at least one item.")
+        job, known = _triage_job(state, job_id, roots_from_uris(roots.roots))
+        store = tri.TriageStore(state.config.home)
+
+        def locked_update() -> tuple[int, int, list[tri.Rejected], tri.TriageRecord, Path]:
+            # One lock across load -> apply -> save -> triage.tsv: concurrent sessions never lose
+            # a change. Errors inside become ToolError; only taking the lock itself lands below.
+            try:
+                with store.locked(job_id):
+                    try:
+                        # Before any change: a triage.tsv the server does not own is never replaced.
+                        state.jobs.check_triage_writable(job)
+                        record = store.load(job_id)
+                    except (JobError, tri.TriageError) as exc:
+                        raise ToolError(str(exc)) from None
+                    applied, unchanged, rejected = tri.apply(
+                        record, known, items, step, state.config.wall_clock()
+                    )
+                    try:
+                        if applied:
+                            store.save(record)
+                        path = state.jobs.write_triage(job, tri.tsv_rows(known, record))
+                    except (JobError, tri.TriageError, OSError) as exc:
+                        raise ToolError(
+                            f"{job.triage_path.name} could not be rewritten ({exc}). The job's "
+                            f"own triage record {'holds' if applied else 'is unchanged by'} this "
+                            "call."
+                        ) from None
+                    return applied, unchanged, rejected, record, path
+            except (tri.TriageError, OSError) as exc:
+                raise ToolError(
+                    f"The triage record of job {job_id} could not be locked ({exc})."
+                ) from None
+
+        # The lock can wait on another session: run it on a worker thread so this server's event
+        # loop (other tools, background jobs, cancellation) never blocks on that wait.
+        applied, unchanged, rejected, record, path = await anyio.to_thread.run_sync(locked_update)
+        return tri.SetTriageResult(
+            job_id=job_id, step=step, applied=applied, unchanged=unchanged, rejected=rejected,
+            triage=tri.counts(known, record), triage_path=str(path),
+            confirmed_top=tri.top_confirmed(known, record) if step == "confirmed" else [],
+        )
+
+    _forbid_extra_arguments(server, "set_triage")
 
     _register_job_tools(server)
     return server
