@@ -165,7 +165,7 @@ disable_error_code = ["index"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths    = ["tests"]
-addopts      = "--cov=biomapper --cov-report=term-missing --cov-fail-under=80"
+addopts      = "--cov=biomapper --cov-report=term-missing --cov-report=xml --cov-fail-under=80"
 
 # ---------------------------------------------------------------------------
 # Coverage
