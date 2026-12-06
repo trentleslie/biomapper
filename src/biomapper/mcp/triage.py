@@ -16,7 +16,9 @@ Triage covers the review items of a harmonize job (row and link) and the weak ro
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
+import os
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -25,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from biomapper.mcp._storage import private_dir, utc, write_private
 from biomapper.mcp.candidates import sanitize
-from biomapper.mcp.references import RefError, RefStore, parse_ref
+from biomapper.mcp.references import RefError, RefStore, _lock, _unlock, parse_ref
 
 TriageStatus = Literal["send_to_experts", "settled", "left_as_is"]
 TriageStep = Literal["proposed", "confirmed"]
@@ -158,13 +160,39 @@ class TriageItem:
 # ---------------------------------------------------------------------------
 
 
-def harmonize_items(index: Any) -> list[TriageItem]:  # noqa: ANN401 — a review_entries.EntryIndex
-    """The review items of a harmonize job, in the list's own (impact) order."""
+MAX_CHAIN = 20
+
+
+def _chain(refs: RefStore | None, start: str) -> set[str]:
+    """Every reference in a run-mismatch chain from START (``superseded_by`` links), cycle-safe."""
+    out: set[str] = {start}
+    cur = start
+    for _ in range(MAX_CHAIN):
+        if refs is None:
+            break
+        try:
+            nxt = refs.load(cur).superseded_by
+        except (RefError, OSError, ValueError):
+            break
+        if not nxt or nxt in out:
+            break
+        out.add(nxt)
+        cur = nxt
+    return out
+
+
+def harmonize_items(index: Any, refs: RefStore | None = None) -> list[TriageItem]:  # noqa: ANN401
+    """The review items of a harmonize job (INDEX: a review_entries.EntryIndex), in impact order.
+
+    A row reference replaced after run mismatches still names its item, through the WHOLE chain
+    (A -> B -> C), not only the first and the latest: ``get_review_item`` follows the chain, so
+    ``set_triage`` must accept every reference in it.
+    """
     out: list[TriageItem] = []
     for entry in index.entries:
         if not entry.ref:
             continue
-        aliases = {entry.ref}
+        aliases = _chain(refs, entry.ref) if entry.kind == "row" else {entry.ref}
         if entry.superseding_ref:
             aliases.add(entry.superseding_ref)
         out.append(TriageItem(ref=entry.ref, kind=entry.kind, impact=entry.impact,
@@ -231,6 +259,25 @@ class TriageStore:
                 f"The triage record of job {job_id} cannot be read ({type(exc).__name__}); it "
                 "is left alone."
             ) from None
+
+    @contextlib.contextmanager
+    def locked(self, job_id: str) -> Iterator[None]:
+        """Exclusive per-job lock held across load, apply, save and the triage.tsv rewrite, so two
+        server sessions sharing a home never save over each other's changes."""
+        # The lock lives in the job's own directory (which exists for every finished job), so a
+        # call that is then refused leaves no triage/ directory behind.
+        jdir = self.path(job_id).parent.parent
+        if jdir.is_symlink() or not jdir.is_dir():
+            raise TriageError(f"{jdir} is not a job directory set_triage can lock.")
+        fd = os.open(jdir / ".triage.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _lock(fd)
+            try:
+                yield
+            finally:
+                _unlock(fd)
+        finally:
+            os.close(fd)
 
     def save(self, record: TriageRecord) -> None:
         path = self.path(record.job_id)

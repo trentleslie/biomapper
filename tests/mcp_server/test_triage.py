@@ -359,3 +359,83 @@ async def test_triage_on_a_map_file_job_writes_beside_its_output(router, tmp_pat
         st = payload(await client.call_tool("job_status", {"job_id": job_id}))["jobs"][0]
         assert st["triage"] == done["triage"]
         assert output.read_bytes() == main_before
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (PR #57): the whole reference chain, and one lock across a call
+# ---------------------------------------------------------------------------
+
+
+def test_harmonize_items_accept_every_reference_in_a_mismatch_chain() -> None:
+    """A -> B -> C: get_review_item follows the chain, so B names the item too, not only A, C."""
+    from types import SimpleNamespace
+
+    from biomapper.mcp import triage as tri
+
+    links = {"jref-a": "jref-b", "jref-b": "jref-c", "jref-c": None}
+    refs = SimpleNamespace(load=lambda r: SimpleNamespace(superseded_by=links[r]))
+    entry = SimpleNamespace(ref="jref-a", kind="row", impact=3, label="x", superseding_ref="jref-c")
+    (item,) = tri.harmonize_items(SimpleNamespace(entries=[entry]), refs)
+    assert item.ref == "jref-a" and item.aliases == {"jref-a", "jref-b", "jref-c"}
+
+    # a cycle or an unreadable link ends the walk without looping or failing
+    looped = {"jref-a": "jref-b", "jref-b": "jref-a"}
+    refs2 = SimpleNamespace(load=lambda r: SimpleNamespace(superseded_by=looped[r]))
+    (item2,) = tri.harmonize_items(SimpleNamespace(entries=[entry]), refs2)
+    assert item2.aliases == {"jref-a", "jref-b", "jref-c"}
+
+
+def test_the_triage_lock_is_exclusive_across_processes(tmp_path) -> None:
+    import subprocess
+    import sys
+
+    from biomapper.mcp import triage as tri
+
+    store = tri.TriageStore(tmp_path)
+    store.path("job-x").parent.parent.mkdir(parents=True)   # a finished job's directory exists
+    lock_file = store.path("job-x").parent.parent / ".triage.lock"
+    probe = ("import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDWR)\n"
+             "try:\n    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(0)\n"
+             "except BlockingIOError:\n    sys.exit(7)\n")
+    with store.locked("job-x"):
+        held = subprocess.run([sys.executable, "-c", probe, str(lock_file)]).returncode
+    free = subprocess.run([sys.executable, "-c", probe, str(lock_file)]).returncode
+    assert held == 7, "another process could take the lock while a set_triage held it"
+    assert free == 0
+
+
+async def test_set_triage_saves_while_holding_the_job_lock(
+    router, tmp_path, data, monkeypatch
+) -> None:
+    from biomapper.mcp import triage as tri
+
+    Scripted(TABLE).mount(router)
+    config = cfg(tmp_path, data)
+    held: list[bool] = []
+    depth = {"n": 0}
+    real_locked, real_save = tri.TriageStore.locked, tri.TriageStore.save
+
+    def locked(self, job_id):
+        import contextlib
+
+        @contextlib.contextmanager
+        def cm():
+            with real_locked(self, job_id):
+                depth["n"] += 1
+                try:
+                    yield
+                finally:
+                    depth["n"] -= 1
+        return cm()
+
+    def save(self, record):
+        held.append(depth["n"] > 0)
+        return real_save(self, record)
+
+    monkeypatch.setattr(tri.TriageStore, "locked", locked)
+    monkeypatch.setattr(tri.TriageStore, "save", save)
+    async with Client(build_server(config)) as client:
+        job_id, refs = await harmonized(client, data)
+        out = await triage(client, job_id, sort_of(refs[:3]), "proposed")
+    assert out["applied"] == 3
+    assert held == [True], "the record was saved outside the per-job lock"

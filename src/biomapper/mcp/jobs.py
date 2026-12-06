@@ -908,8 +908,11 @@ class JobManager:
         )
         # Phase 2: the job summary states the triage counts once a triage record exists.
         by_id = {j.job_id: j for j in jobs}
-        for status in (*listing.jobs, *listing.harmonize_jobs):
+        # Two loops, not one over both lists: each status type declares `triage` (mypy --strict).
+        for status in listing.jobs:
             status.triage = self.triage_counts(by_id[status.job_id], always=False)
+        for hstatus in listing.harmonize_jobs:
+            hstatus.triage = self.triage_counts(by_id[hstatus.job_id], always=False)
         return listing
 
     # -- validation ----------------------------------------------------
@@ -1612,7 +1615,7 @@ class JobManager:
             from biomapper.mcp.review_entries import EntryStore
 
             index = EntryStore(self.config.home).load(job.job_id)
-            return triage_mod.harmonize_items(index) if index is not None else None
+            return triage_mod.harmonize_items(index, self.refs) if index is not None else None
         if job.state != "complete":
             return None
         return triage_mod.file_items(self.refs, job.job_id)

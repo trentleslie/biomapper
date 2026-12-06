@@ -787,7 +787,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         return rev.page(
             index, kind=kind, offset=offset, limit=size, suggestion_of=_suggestion_of(state),
             status=status,
-            status_of=tri.lookup(cfg.home, job_id, tri.harmonize_items(index)),
+            status_of=tri.lookup(cfg.home, job_id, tri.harmonize_items(index, state.refs)),
             triage=_triage_counts(state, job_id),
         )
 
@@ -830,7 +830,7 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
             entry = found
         out = rev.detail(entry, index, _suggestion_of(state)(entry))
         out.triage_status = tri.lookup(
-            state.config.home, index.job_id, tri.harmonize_items(index))(entry.ref)
+            state.config.home, index.job_id, tri.harmonize_items(index, state.refs))(entry.ref)
         out.triage = _triage_counts(state, index.job_id)
         return out
 
@@ -862,22 +862,30 @@ def build_server(config: ServerConfig | None = None) -> MCPServer[AppState]:
         job, known = _triage_job(state, job_id, roots_from_uris(roots.roots))
         store = tri.TriageStore(state.config.home)
         try:
-            # Before any change: a triage.tsv the server does not own is never replaced.
-            state.jobs.check_triage_writable(job)
-            record = store.load(job_id)
-        except (JobError, tri.TriageError) as exc:
-            raise ToolError(str(exc)) from None
-        applied, unchanged, rejected = tri.apply(
-            record, known, items, step, state.config.wall_clock()
-        )
-        try:
-            if applied:
-                store.save(record)
-            path = state.jobs.write_triage(job, tri.tsv_rows(known, record))
-        except (JobError, tri.TriageError, OSError) as exc:
+            # One lock across load -> apply -> save -> triage.tsv: concurrent sessions never lose a
+            # change. Errors inside become ToolError; only taking the lock itself lands below.
+            with store.locked(job_id):
+                try:
+                    # Before any change: a triage.tsv the server does not own is never replaced.
+                    state.jobs.check_triage_writable(job)
+                    record = store.load(job_id)
+                except (JobError, tri.TriageError) as exc:
+                    raise ToolError(str(exc)) from None
+                applied, unchanged, rejected = tri.apply(
+                    record, known, items, step, state.config.wall_clock()
+                )
+                try:
+                    if applied:
+                        store.save(record)
+                    path = state.jobs.write_triage(job, tri.tsv_rows(known, record))
+                except (JobError, tri.TriageError, OSError) as exc:
+                    raise ToolError(
+                        f"{job.triage_path.name} could not be rewritten ({exc}). The job's own "
+                        f"triage record {'holds' if applied else 'is unchanged by'} this call."
+                    ) from None
+        except (tri.TriageError, OSError) as exc:
             raise ToolError(
-                f"{job.triage_path.name} could not be rewritten ({exc}). The job's own triage "
-                f"record {'holds' if applied else 'is unchanged by'} this call."
+                f"The triage record of job {job_id} could not be locked ({exc})."
             ) from None
         return tri.SetTriageResult(
             job_id=job_id, step=step, applied=applied, unchanged=unchanged, rejected=rejected,
