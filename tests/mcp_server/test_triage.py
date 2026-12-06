@@ -439,3 +439,43 @@ async def test_set_triage_saves_while_holding_the_job_lock(
         out = await triage(client, job_id, sort_of(refs[:3]), "proposed")
     assert out["applied"] == 3
     assert held == [True], "the record was saved outside the per-job lock"
+
+
+async def test_a_held_triage_lock_does_not_block_the_event_loop(router, tmp_path, data) -> None:
+    """While another session holds the job lock, set_triage waits on a worker thread: the server's
+    event loop keeps running (a ticker keeps advancing), and the call completes once released."""
+    import subprocess
+    import sys
+
+    import anyio
+
+    Scripted(TABLE).mount(router)
+    config = cfg(tmp_path, data)
+    async with Client(build_server(config)) as client:
+        job_id, refs = await harmonized(client, data)
+        lock_file = config.home / "jobs" / job_id / ".triage.lock"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl,os,sys,time; fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600);"
+             "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(1.5)",
+             str(lock_file)],
+            stdout=subprocess.PIPE, text=True)
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        ticks = 0
+        result: dict = {}
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not result:
+                ticks += 1
+                await anyio.sleep(0.05)
+
+        async def call() -> None:
+            result.update(await triage(client, job_id, sort_of(refs[:2]), "proposed"))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(ticker)
+            tg.start_soon(call)
+        holder.wait(timeout=10)
+    assert result["applied"] == 2
+    assert ticks >= 10, f"the event loop stalled while the lock was held ({ticks} ticks)"
